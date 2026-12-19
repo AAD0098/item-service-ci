@@ -1,29 +1,143 @@
-"""Minimal item service used by the integration test suite."""
+"""Item service. The transport supplies the authenticated identity, never a client role."""
 
-from __future__ import annotations
-
+import json
+import logging
+import time
+from datetime import datetime, timezone
 from typing import Any
+
+audit = logging.getLogger("items.audit")
+PERMISSIONS = {
+    "viewer": {"read"},
+    "editor": {"read", "create", "update"},
+    "admin": {"read", "create", "update", "delete"},
+}
 
 
 class ItemService:
-    def __init__(self) -> None:
+    def __init__(self, roles=None, *, version="dev", clock=time.monotonic) -> None:
         self._items: dict[str, dict[str, Any]] = {}
+        self._events = []
+        self._roles = dict(roles or {})
+        self._clock = clock
+        self._started = clock()
+        self._version = version
 
-    def health(self) -> dict[str, str]:
-        return {"status": "ok"}
+    def health(self):
+        return {
+            "status": "ok",
+            "version": self._version,
+            "uptime_seconds": self._clock() - self._started,
+        }
 
-    def create_item(self, item_id: str, name: str) -> dict[str, Any]:
-        clean_id = item_id.strip()
-        clean_name = name.strip()
-        if not clean_id or not clean_name:
-            raise ValueError("item_id and name must be non-empty")
-        if clean_id in self._items:
-            raise KeyError(f"item already exists: {clean_id}")
-        record = {"id": clean_id, "name": clean_name}
-        self._items[clean_id] = record
-        return dict(record)
+    def readiness(self):
+        data = self.health()
+        try:
+            if self._items is None:
+                raise ConnectionError("Store unavailable")
+            len(self._items)
+        except OSError:
+            data["status"] = "not_ready"
+        else:
+            data["status"] = "ready"
+        return data
 
-    def get_item(self, item_id: str) -> dict[str, Any]:
-        if item_id not in self._items:
-            raise KeyError(f"item not found: {item_id}")
+    def _authorize(self, actor, action, target, request_id, metadata):
+        if action not in PERMISSIONS.get(self._roles.get(actor), ()):
+            self._record(actor, action, target, "denied", request_id, metadata)
+            raise PermissionError("Forbidden")
+
+    def _record(self, actor, action, target, outcome, request_id, metadata):
+        event = dict(
+            actor=actor,
+            action=action,
+            target=target,
+            outcome=outcome,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            request_id=request_id,
+            metadata=_redact(metadata or {}),
+        )
+        self._events.append(event)
+        audit.info("item operation", extra=event)
+
+    def export_audit_logs(self, format="json"):
+        if format != "json":
+            raise ValueError("Only JSON export is supported")
+        return json.dumps(self._events, sort_keys=True)
+
+    def create_item(self, item_id, name, *, actor, request_id=None, metadata=None):
+        item_id = _clean(item_id)
+        self._authorize(actor, "create", item_id, request_id, metadata)
+        name = _clean(name)
+        if item_id in self._items:
+            raise KeyError("Duplicate item")
+        self._items[item_id] = {"id": item_id, "name": name}
+        self._record(actor, "create", item_id, "created", request_id, metadata)
         return dict(self._items[item_id])
+
+    def get_item(self, item_id, *, actor, request_id=None, metadata=None):
+        item_id = _clean(item_id)
+        self._authorize(actor, "read", item_id, request_id, metadata)
+        return dict(self._items[item_id])
+
+    def list_items(self, *, actor, request_id=None, metadata=None):
+        self._authorize(actor, "read", "*", request_id, metadata)
+        return [dict(self._items[key]) for key in sorted(self._items)]
+
+    def update_item(self, item_id, name, *, actor, request_id=None, metadata=None):
+        item_id = _clean(item_id)
+        self._authorize(actor, "update", item_id, request_id, metadata)
+        self._items[item_id]["name"] = _clean(name)
+        self._record(actor, "update", item_id, "updated", request_id, metadata)
+        return dict(self._items[item_id])
+
+    def delete_item(self, item_id, *, actor, request_id=None, metadata=None):
+        item_id = _clean(item_id)
+        self._authorize(actor, "delete", item_id, request_id, metadata)
+        del self._items[item_id]
+        self._record(actor, "delete", item_id, "deleted", request_id, metadata)
+
+    def handle(self, actor, method, item_id=None, name="", *, request_id=None, metadata=None):
+        context = dict(actor=actor, request_id=request_id, metadata=metadata)
+        try:
+            if method == "POST":
+                return 201, self.create_item(item_id, name, **context)
+            if method == "GET":
+                if item_id is None:
+                    return 200, self.list_items(**context)
+                return 200, self.get_item(item_id, **context)
+            if method in ("PUT", "PATCH"):
+                return 200, self.update_item(item_id, name, **context)
+            if method == "DELETE":
+                self.delete_item(item_id, **context)
+                return 204, None
+            return 405, {"error": "method_not_allowed"}
+        except PermissionError:
+            return 403, {"error": "forbidden"}
+        except KeyError:
+            return (
+                (409, {"error": "duplicate"}) if method == "POST" else (404, {"error": "not_found"})
+            )
+        except ValueError:
+            return 400, {"error": "invalid_item"}
+
+
+def _clean(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Expected non-empty text")
+    return value.strip()
+
+
+def _redact(data):
+    if isinstance(data, dict):
+        private = ("password", "secret", "token", "apikey", "authorization", "cookie")
+        result = {}
+        for key, value in data.items():
+            normalized = str(key).casefold().replace("_", "").replace("-", "")
+            result[str(key)] = (
+                "[REDACTED]" if any(k in normalized for k in private) else _redact(value)
+            )
+        return result
+    if isinstance(data, (list, tuple)):
+        return [_redact(item) for item in data]
+    return data
