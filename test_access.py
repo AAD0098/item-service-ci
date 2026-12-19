@@ -54,7 +54,7 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(result[0], 200)
         self.assertEqual(logs.records[0].request_id, "abc")
         self.assertNotIn("private", str(logs.records[0].metadata))
-        self.assertEqual(svc.handle("v", "GET")[1], [{"id": "1", "name": "two"}])
+        self.assertEqual(svc.handle("v", "GET")[1], [{"id": "1", "name": "two", "version": 2}])
         data = svc.export_audit_logs()
         self.assertEqual(data, svc.export_audit_logs())
         self.assertNotIn("private", data)

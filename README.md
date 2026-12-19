@@ -21,6 +21,16 @@ editors can also create, and admins can also delete. Unknown identities are deni
 Enable INFO on items.audit and capture actor, action, target, outcome and timestamp
 from the log record. Use health() for liveness and readiness() for store readiness.
 
+## Conditional updates
+
+Each new item starts at `version=1`. Pass the version you read as
+`expected_version` to `update_item` or to `handle` for PUT and PATCH.
+Every successful update increments the version, including unconditional
+updates that omit this argument. A stale update leaves the item unchanged,
+records a conflict and raises `VersionConflict`. The handler returns HTTP 409
+with `{"error": "version_conflict"}`. Read the item again before reconciling
+changes. The check applies within one in-memory service instance.
+
 ## Local coverage
 
 Run from the repository root. Set the GitHub repository variable COVERAGE_MIN
