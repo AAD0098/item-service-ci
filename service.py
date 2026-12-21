@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
+from threading import RLock
 from typing import Any
 
 audit = logging.getLogger("items.audit")
@@ -14,9 +15,14 @@ PERMISSIONS = {
 }
 
 
+class VersionConflict(Exception):
+    """The item changed after the caller read it."""
+
+
 class ItemService:
     def __init__(self, roles=None, *, version="dev", clock=time.monotonic) -> None:
         self._items: dict[str, dict[str, Any]] = {}
+        self._lock = RLock()
         self._events = []
         self._roles = dict(roles or {})
         self._clock = clock
@@ -69,35 +75,52 @@ class ItemService:
         item_id = _clean(item_id)
         self._authorize(actor, "create", item_id, request_id, metadata)
         name = _clean(name)
-        if item_id in self._items:
-            raise KeyError("Duplicate item")
-        self._items[item_id] = {"id": item_id, "name": name}
-        self._record(actor, "create", item_id, "created", request_id, metadata)
-        return dict(self._items[item_id])
+        with self._lock:
+            if item_id in self._items:
+                raise KeyError("Duplicate item")
+            self._items[item_id] = {"id": item_id, "name": name, "version": 1}
+            self._record(actor, "create", item_id, "created", request_id, metadata)
+            return dict(self._items[item_id])
 
     def get_item(self, item_id, *, actor, request_id=None, metadata=None):
         item_id = _clean(item_id)
         self._authorize(actor, "read", item_id, request_id, metadata)
-        return dict(self._items[item_id])
+        with self._lock:
+            return dict(self._items[item_id])
 
     def list_items(self, *, actor, request_id=None, metadata=None):
         self._authorize(actor, "read", "*", request_id, metadata)
-        return [dict(self._items[key]) for key in sorted(self._items)]
+        with self._lock:
+            return [dict(self._items[key]) for key in sorted(self._items)]
 
-    def update_item(self, item_id, name, *, actor, request_id=None, metadata=None):
+    def update_item(
+        self, item_id, name, *, actor, expected_version=None, request_id=None, metadata=None
+    ):
         item_id = _clean(item_id)
         self._authorize(actor, "update", item_id, request_id, metadata)
-        self._items[item_id]["name"] = _clean(name)
-        self._record(actor, "update", item_id, "updated", request_id, metadata)
-        return dict(self._items[item_id])
+        name = _clean(name)
+        if expected_version is not None and type(expected_version) is not int:
+            raise ValueError("Expected an integer version")
+        with self._lock:
+            current = self._items[item_id]
+            if expected_version is not None and current["version"] != expected_version:
+                self._record(actor, "update", item_id, "conflict", request_id, metadata)
+                raise VersionConflict("Item version has changed")
+            self._items[item_id] = dict(current, name=name, version=current["version"] + 1)
+            self._record(actor, "update", item_id, "updated", request_id, metadata)
+            return dict(self._items[item_id])
 
     def delete_item(self, item_id, *, actor, request_id=None, metadata=None):
         item_id = _clean(item_id)
         self._authorize(actor, "delete", item_id, request_id, metadata)
-        del self._items[item_id]
-        self._record(actor, "delete", item_id, "deleted", request_id, metadata)
+        with self._lock:
+            del self._items[item_id]
+            self._record(actor, "delete", item_id, "deleted", request_id, metadata)
 
-    def handle(self, actor, method, item_id=None, name="", *, request_id=None, metadata=None):
+    def handle(
+        self, actor, method, item_id=None, name="", *,
+        expected_version=None, request_id=None, metadata=None
+    ):
         context = dict(actor=actor, request_id=request_id, metadata=metadata)
         try:
             if method == "POST":
@@ -107,11 +130,13 @@ class ItemService:
                     return 200, self.list_items(**context)
                 return 200, self.get_item(item_id, **context)
             if method in ("PUT", "PATCH"):
-                return 200, self.update_item(item_id, name, **context)
+                return 200, self.update_item(item_id, name, expected_version=expected_version, **context)
             if method == "DELETE":
                 self.delete_item(item_id, **context)
                 return 204, None
             return 405, {"error": "method_not_allowed"}
+        except VersionConflict:
+            return 409, {"error": "version_conflict"}
         except PermissionError:
             return 403, {"error": "forbidden"}
         except KeyError:
